@@ -1,0 +1,36 @@
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go build
+/6.5840/src/main/mrsequential
+/6.5840/src/main/mrcoordinator
+/6.5840/src/main/mrworker
+/6.5840/src/main/kvsrv1d
+/6.5840/src/main/raft1d
+/6.5840/src/main/kvraft1d
+/6.5840/src/main/rsm1d
+/6.5840/src/main/shardgrp1d
+*.so
+
+# Go plugins
+/6.5840/src/mrapps/*.so
+
+# MapReduce output
+mr-*
+mr-out-*
+
+# Tutorial output
+go-tutorial/07-file-io-and-json/output.json
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
