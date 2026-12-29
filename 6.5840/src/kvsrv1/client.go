@@ -1,6 +1,8 @@
 package kvsrv
 
 import (
+	"time"
+
 	"6.5840/kvsrv1/rpc"
 	kvtest "6.5840/kvtest1"
 	tester "6.5840/tester1"
@@ -29,9 +31,13 @@ func MakeClerk(clnt *tester.Clnt, server string) kvtest.IKVClerk {
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	args := rpc.GetArgs{Key: key}
-	var reply rpc.GetReply
-	ck.clnt.Call(ck.server, "KVServer.Get", &args, &reply)
-	return reply.Value, reply.Version, reply.Err
+	for {
+		var reply rpc.GetReply
+		if ck.clnt.Call(ck.server, "KVServer.Get", &args, &reply) {
+			return reply.Value, reply.Version, reply.Err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // Put updates key with value only if the version in the
@@ -53,7 +59,14 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
 	args := rpc.PutArgs{Key: key, Value: value, Version: version}
-	var reply rpc.PutReply
-	ck.clnt.Call(ck.server, "KVServer.Put", &args, &reply)
-	return reply.Err
+	for first := true; ; first = false {
+		var reply rpc.PutReply
+		if ck.clnt.Call(ck.server, "KVServer.Put", &args, &reply) {
+			if !first && reply.Err == rpc.ErrVersion {
+				return rpc.ErrMaybe
+			}
+			return reply.Err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }

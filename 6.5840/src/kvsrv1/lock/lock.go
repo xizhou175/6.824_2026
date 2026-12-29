@@ -39,16 +39,28 @@ func (lk *Lock) Acquire() {
 		value, version, err := lk.ck.Get(lk.lockname)
 		switch err {
 		case rpc.ErrNoKey:
-			if lk.ck.Put(lk.lockname, lk.owner, 0) == rpc.OK {
+			if lk.acquire(0) {
 				return
 			}
 		case rpc.OK:
-			if value == "" && lk.ck.Put(lk.lockname, lk.owner, version) == rpc.OK {
+			if value == "" && lk.acquire(version) {
 				return
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func (lk *Lock) acquire(version rpc.Tversion) bool {
+	err := lk.ck.Put(lk.lockname, lk.owner, version)
+	if err == rpc.OK {
+		return true
+	}
+	if err == rpc.ErrMaybe {
+		value, _, getErr := lk.ck.Get(lk.lockname)
+		return getErr == rpc.OK && value == lk.owner
+	}
+	return false
 }
 
 func (lk *Lock) Release() {
@@ -58,8 +70,15 @@ func (lk *Lock) Release() {
 			return
 		}
 		if err == rpc.OK && value == lk.owner {
-			if lk.ck.Put(lk.lockname, "", version) == rpc.OK {
+			putErr := lk.ck.Put(lk.lockname, "", version)
+			if putErr == rpc.OK {
 				return
+			}
+			if putErr == rpc.ErrMaybe {
+				value, _, getErr := lk.ck.Get(lk.lockname)
+				if getErr == rpc.ErrNoKey || (getErr == rpc.OK && value != lk.owner) {
+					return
+				}
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
