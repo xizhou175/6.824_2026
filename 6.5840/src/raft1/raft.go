@@ -8,12 +8,12 @@ package raft
 // raft interface.
 
 import (
-	//	"bytes"
+	"bytes"
 	"math/rand"
 	"sync"
 	"time"
 
-	//	"6.5840/labgob"
+	"6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	"6.5840/tester1"
@@ -41,6 +41,7 @@ type Raft struct {
 	nextIndex        []int
 	matchIndex       []int
 	applyCh          chan raftapi.ApplyMsg
+	replicating      []bool
 }
 
 type LogEntry struct {
@@ -72,14 +73,12 @@ func (rf *Raft) GetState() (int, bool) {
 // after you've implemented snapshots, pass the current snapshot
 // (or nil if there's not yet a snapshot).
 func (rf *Raft) persist() {
-	// Your code here (3C).
-	// Example:
-	// w := new(bytes.Buffer)
-	// e := labgob.NewEncoder(w)
-	// e.Encode(rf.xxx)
-	// e.Encode(rf.yyy)
-	// raftstate := w.Bytes()
-	// rf.persister.Save(raftstate, nil)
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	_ = e.Encode(rf.currentTerm)
+	_ = e.Encode(rf.votedFor)
+	_ = e.Encode(rf.log)
+	rf.persister.Save(w.Bytes(), nil)
 }
 
 // restore previously persisted state.
@@ -87,19 +86,21 @@ func (rf *Raft) readPersist(data []byte) {
 	if data == nil || len(data) < 1 { // bootstrap without any state?
 		return
 	}
-	// Your code here (3C).
-	// Example:
-	// r := bytes.NewBuffer(data)
-	// d := labgob.NewDecoder(r)
-	// var xxx
-	// var yyy
-	// if d.Decode(&xxx) != nil ||
-	//    d.Decode(&yyy) != nil {
-	//   error...
-	// } else {
-	//   rf.xxx = xxx
-	//   rf.yyy = yyy
-	// }
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+	var currentTerm int
+	var votedFor int
+	var logEntries []LogEntry
+	if d.Decode(&currentTerm) != nil ||
+		d.Decode(&votedFor) != nil ||
+		d.Decode(&logEntries) != nil {
+		return
+	}
+	rf.currentTerm = currentTerm
+	rf.votedFor = votedFor
+	if len(logEntries) > 0 {
+		rf.log = logEntries
+	}
 }
 
 // how many bytes in Raft's persisted log?
@@ -155,6 +156,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	if (rf.votedFor == -1 || rf.votedFor == args.CandidateID) && upToDate {
 		rf.votedFor = args.CandidateID
 		rf.resetElectionDeadlineLocked()
+		rf.persist()
 		reply.VoteGranted = true
 	}
 }
@@ -171,6 +173,9 @@ type AppendEntriesArgs struct {
 type AppendEntriesReply struct {
 	Term    int
 	Success bool
+	XTerm   int
+	XIndex  int
+	XLen    int
 }
 
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
@@ -190,21 +195,38 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	rf.resetElectionDeadlineLocked()
 	if args.PrevLogIndex < 0 || args.PrevLogIndex >= len(rf.log) ||
 		rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+		reply.XLen = len(rf.log)
+		if args.PrevLogIndex >= len(rf.log) {
+			reply.XTerm = -1
+			reply.XIndex = len(rf.log)
+		} else {
+			reply.XTerm = rf.log[args.PrevLogIndex].Term
+			reply.XIndex = args.PrevLogIndex
+			for reply.XIndex > 0 && rf.log[reply.XIndex-1].Term == reply.XTerm {
+				reply.XIndex--
+			}
+		}
 		reply.Term = rf.currentTerm
 		return
 	}
+	logChanged := false
 	for i, entry := range args.Entries {
 		index := args.PrevLogIndex + 1 + i
 		if index < len(rf.log) {
 			if rf.log[index].Term != entry.Term {
 				rf.log = rf.log[:index]
 				rf.log = append(rf.log, args.Entries[i:]...)
+				logChanged = true
 				break
 			}
 		} else {
 			rf.log = append(rf.log, args.Entries[i:]...)
+			logChanged = true
 			break
 		}
+	}
+	if logChanged {
+		rf.persist()
 	}
 	if args.LeaderCommit > rf.commitIndex {
 		rf.commitIndex = min(args.LeaderCommit, len(rf.log)-1)
@@ -269,6 +291,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	}
 	term := rf.currentTerm
 	rf.log = append(rf.log, LogEntry{Command: command, Term: term})
+	rf.persist()
 	index := len(rf.log) - 1
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
@@ -285,6 +308,7 @@ func (rf *Raft) ticker() {
 			if now.Sub(rf.lastHeartbeat) >= 100*time.Millisecond {
 				rf.lastHeartbeat = now
 				rf.mu.Unlock()
+				rf.sendHeartbeats()
 				rf.replicateAll()
 			} else {
 				rf.mu.Unlock()
@@ -306,6 +330,7 @@ func (rf *Raft) startElectionLocked() int {
 	rf.votedFor = rf.me
 	rf.votesReceived = 1
 	rf.resetElectionDeadlineLocked()
+	rf.persist()
 	return rf.currentTerm
 }
 
@@ -353,7 +378,8 @@ func (rf *Raft) replicateAll() {
 		return
 	}
 	for peer := range rf.peers {
-		if peer != rf.me {
+		if peer != rf.me && !rf.replicating[peer] {
+			rf.replicating[peer] = true
 			go rf.replicatePeer(peer)
 		}
 	}
@@ -361,6 +387,12 @@ func (rf *Raft) replicateAll() {
 }
 
 func (rf *Raft) replicatePeer(server int) {
+	defer func() {
+		rf.mu.Lock()
+		rf.replicating[server] = false
+		rf.mu.Unlock()
+	}()
+
 	for {
 		rf.mu.Lock()
 		if rf.state != leader {
@@ -402,13 +434,68 @@ func (rf *Raft) replicatePeer(server int) {
 			rf.mu.Unlock()
 			return
 		}
-		if rf.nextIndex[server] > 1 {
-			rf.nextIndex[server]--
-			rf.mu.Unlock()
-			continue
+		if reply.XTerm == -1 {
+			rf.nextIndex[server] = reply.XLen
+		} else {
+			lastIndex := -1
+			for i := len(rf.log) - 1; i >= 1; i-- {
+				if rf.log[i].Term == reply.XTerm {
+					lastIndex = i
+					break
+				}
+			}
+
+			if lastIndex >= 0 {
+				rf.nextIndex[server] = lastIndex + 1
+			} else {
+				rf.nextIndex[server] = reply.XIndex
+			}
+		}
+		if rf.nextIndex[server] < 1 {
+			rf.nextIndex[server] = 1
 		}
 		rf.mu.Unlock()
+		continue
+	}
+}
+
+func (rf *Raft) sendHeartbeats() {
+	rf.mu.Lock()
+	if rf.state != leader {
+		rf.mu.Unlock()
 		return
+	}
+	term := rf.currentTerm
+	args := make([]*AppendEntriesArgs, len(rf.peers))
+	for peer := range rf.peers {
+		if peer == rf.me {
+			continue
+		}
+		args[peer] = &AppendEntriesArgs{
+			Term:         term,
+			LeaderID:     rf.me,
+			PrevLogIndex: 0,
+			PrevLogTerm:  0,
+			LeaderCommit: 0,
+		}
+	}
+	rf.mu.Unlock()
+
+	for peer := range rf.peers {
+		if peer == rf.me {
+			continue
+		}
+		go func(server int, heartbeat *AppendEntriesArgs) {
+			var reply AppendEntriesReply
+			if !rf.sendAppendEntries(server, heartbeat, &reply) {
+				return
+			}
+			rf.mu.Lock()
+			defer rf.mu.Unlock()
+			if reply.Term > rf.currentTerm {
+				rf.becomeFollowerLocked(reply.Term)
+			}
+		}(peer, args[peer])
 	}
 }
 
@@ -467,11 +554,15 @@ func min(a, b int) int {
 }
 
 func (rf *Raft) becomeFollowerLocked(term int) {
+	termChanged := term != rf.currentTerm
 	rf.currentTerm = term
 	rf.state = follower
 	rf.votedFor = -1
 	rf.votesReceived = 0
 	rf.resetElectionDeadlineLocked()
+	if termChanged {
+		rf.persist()
+	}
 }
 
 func (rf *Raft) resetElectionDeadlineLocked() {
@@ -500,6 +591,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 	rf.applyCh = applyCh
+	rf.replicating = make([]bool, len(peers))
 	rf.resetElectionDeadlineLocked()
 
 	// Your initialization code here (3A, 3B, 3C).
