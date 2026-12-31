@@ -36,12 +36,15 @@ type Raft struct {
 	lastHeartbeat    time.Time
 	votesReceived    int
 	log              []LogEntry
+	snapshotIndex    int
+	snapshotTerm     int
+	snapshot         []byte
 	commitIndex      int
 	lastApplied      int
 	nextIndex        []int
 	matchIndex       []int
 	applyCh          chan raftapi.ApplyMsg
-	replicating      []bool
+	inFlight         []int
 }
 
 type LogEntry struct {
@@ -78,7 +81,9 @@ func (rf *Raft) persist() {
 	_ = e.Encode(rf.currentTerm)
 	_ = e.Encode(rf.votedFor)
 	_ = e.Encode(rf.log)
-	rf.persister.Save(w.Bytes(), nil)
+	_ = e.Encode(rf.snapshotIndex)
+	_ = e.Encode(rf.snapshotTerm)
+	rf.persister.Save(w.Bytes(), rf.snapshot)
 }
 
 // restore previously persisted state.
@@ -91,9 +96,13 @@ func (rf *Raft) readPersist(data []byte) {
 	var currentTerm int
 	var votedFor int
 	var logEntries []LogEntry
+	var snapshotIndex int
+	var snapshotTerm int
 	if d.Decode(&currentTerm) != nil ||
 		d.Decode(&votedFor) != nil ||
-		d.Decode(&logEntries) != nil {
+		d.Decode(&logEntries) != nil ||
+		d.Decode(&snapshotIndex) != nil ||
+		d.Decode(&snapshotTerm) != nil {
 		return
 	}
 	rf.currentTerm = currentTerm
@@ -101,6 +110,8 @@ func (rf *Raft) readPersist(data []byte) {
 	if len(logEntries) > 0 {
 		rf.log = logEntries
 	}
+	rf.snapshotIndex = snapshotIndex
+	rf.snapshotTerm = snapshotTerm
 }
 
 // how many bytes in Raft's persisted log?
@@ -115,8 +126,18 @@ func (rf *Raft) PersistBytes() int {
 // service no longer needs the log through (and including)
 // that index. Raft should now trim its log as much as possible.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
-	// Your code here (3D).
-
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if index <= rf.snapshotIndex || index > rf.lastApplied {
+		return
+	}
+	term := rf.termAt(index)
+	offset := index - rf.snapshotIndex
+	rf.log = append([]LogEntry{{Term: term}}, rf.log[offset+1:]...)
+	rf.snapshotIndex = index
+	rf.snapshotTerm = term
+	rf.snapshot = append([]byte(nil), snapshot...)
+	rf.persist()
 }
 
 // example RequestVote RPC arguments structure.
@@ -149,8 +170,8 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.becomeFollowerLocked(args.Term)
 	}
 	reply.Term = rf.currentTerm
-	lastLogIndex := len(rf.log) - 1
-	lastLogTerm := rf.log[lastLogIndex].Term
+	lastLogIndex := rf.lastLogIndex()
+	lastLogTerm := rf.termAt(lastLogIndex)
 	upToDate := args.LastLogTerm > lastLogTerm ||
 		(args.LastLogTerm == lastLogTerm && args.LastLogIndex >= lastLogIndex)
 	if (rf.votedFor == -1 || rf.votedFor == args.CandidateID) && upToDate {
@@ -178,6 +199,18 @@ type AppendEntriesReply struct {
 	XLen    int
 }
 
+type InstallSnapshotArgs struct {
+	Term              int
+	LeaderID          int
+	LastIncludedIndex int
+	LastIncludedTerm  int
+	Data              []byte
+}
+
+type InstallSnapshotReply struct {
+	Term int
+}
+
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -193,16 +226,19 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.state = follower
 	}
 	rf.resetElectionDeadlineLocked()
-	if args.PrevLogIndex < 0 || args.PrevLogIndex >= len(rf.log) ||
-		rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
-		reply.XLen = len(rf.log)
-		if args.PrevLogIndex >= len(rf.log) {
+	if args.PrevLogIndex < rf.snapshotIndex || args.PrevLogIndex > rf.lastLogIndex() ||
+		rf.termAt(args.PrevLogIndex) != args.PrevLogTerm {
+		reply.XLen = rf.lastLogIndex() + 1
+		if args.PrevLogIndex < rf.snapshotIndex {
 			reply.XTerm = -1
-			reply.XIndex = len(rf.log)
+			reply.XIndex = rf.snapshotIndex + 1
+		} else if args.PrevLogIndex > rf.lastLogIndex() {
+			reply.XTerm = -1
+			reply.XIndex = rf.lastLogIndex() + 1
 		} else {
-			reply.XTerm = rf.log[args.PrevLogIndex].Term
+			reply.XTerm = rf.termAt(args.PrevLogIndex)
 			reply.XIndex = args.PrevLogIndex
-			for reply.XIndex > 0 && rf.log[reply.XIndex-1].Term == reply.XTerm {
+			for reply.XIndex > rf.snapshotIndex && rf.termAt(reply.XIndex-1) == reply.XTerm {
 				reply.XIndex--
 			}
 		}
@@ -212,9 +248,9 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	logChanged := false
 	for i, entry := range args.Entries {
 		index := args.PrevLogIndex + 1 + i
-		if index < len(rf.log) {
-			if rf.log[index].Term != entry.Term {
-				rf.log = rf.log[:index]
+		if index <= rf.lastLogIndex() {
+			if rf.termAt(index) != entry.Term {
+				rf.log = append([]LogEntry(nil), rf.log[:index-rf.snapshotIndex]...)
 				rf.log = append(rf.log, args.Entries[i:]...)
 				logChanged = true
 				break
@@ -228,11 +264,42 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if logChanged {
 		rf.persist()
 	}
-	if args.LeaderCommit > rf.commitIndex {
-		rf.commitIndex = min(args.LeaderCommit, len(rf.log)-1)
-	}
+	// An older RPC may only verify a prefix of the local log.
+	rf.commitIndex = max(rf.commitIndex, min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries)))
+
 	reply.Term = rf.currentTerm
 	reply.Success = true
+}
+
+func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	reply.Term = rf.currentTerm
+	if args.Term < rf.currentTerm {
+		return
+	}
+	if args.Term > rf.currentTerm {
+		rf.becomeFollowerLocked(args.Term)
+	} else {
+		rf.state = follower
+	}
+	rf.resetElectionDeadlineLocked()
+	reply.Term = rf.currentTerm
+	if args.LastIncludedIndex <= rf.commitIndex {
+		return
+	}
+	if args.LastIncludedIndex <= rf.lastLogIndex() &&
+		rf.termAt(args.LastIncludedIndex) == args.LastIncludedTerm {
+		offset := args.LastIncludedIndex - rf.snapshotIndex
+		rf.log = append([]LogEntry{{Term: args.LastIncludedTerm}}, rf.log[offset+1:]...)
+	} else {
+		rf.log = []LogEntry{{Term: args.LastIncludedTerm}}
+	}
+	rf.snapshotIndex = args.LastIncludedIndex
+	rf.snapshotTerm = args.LastIncludedTerm
+	rf.snapshot = append([]byte(nil), args.Data...)
+	rf.commitIndex = rf.snapshotIndex
+	rf.persist()
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -271,6 +338,10 @@ func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 	return rf.peers[server].Call("Raft.AppendEntries", args, reply)
 }
 
+func (rf *Raft) sendInstallSnapshot(server int, args *InstallSnapshotArgs, reply *InstallSnapshotReply) bool {
+	return rf.peers[server].Call("Raft.InstallSnapshot", args, reply)
+}
+
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
 // server isn't the leader, returns false. otherwise start the
@@ -292,11 +363,11 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	term := rf.currentTerm
 	rf.log = append(rf.log, LogEntry{Command: command, Term: term})
 	rf.persist()
-	index := len(rf.log) - 1
+	index := rf.lastLogIndex()
 	rf.matchIndex[rf.me] = index
 	rf.nextIndex[rf.me] = index + 1
 	rf.mu.Unlock()
-	rf.replicateAll()
+	rf.replicateAll(false)
 	return index, term, true
 }
 
@@ -308,8 +379,7 @@ func (rf *Raft) ticker() {
 			if now.Sub(rf.lastHeartbeat) >= 100*time.Millisecond {
 				rf.lastHeartbeat = now
 				rf.mu.Unlock()
-				rf.sendHeartbeats()
-				rf.replicateAll()
+				rf.replicateAll(true)
 			} else {
 				rf.mu.Unlock()
 			}
@@ -336,12 +406,12 @@ func (rf *Raft) startElectionLocked() int {
 
 func (rf *Raft) requestVotes(term int) {
 	rf.mu.Lock()
-	lastLogIndex := len(rf.log) - 1
+	lastLogIndex := rf.lastLogIndex()
 	args := &RequestVoteArgs{
 		Term:         term,
 		CandidateID:  rf.me,
 		LastLogIndex: lastLogIndex,
-		LastLogTerm:  rf.log[lastLogIndex].Term,
+		LastLogTerm:  rf.termAt(lastLogIndex),
 	}
 	rf.mu.Unlock()
 	for peer := range rf.peers {
@@ -371,15 +441,16 @@ func (rf *Raft) requestVotes(term int) {
 	}
 }
 
-func (rf *Raft) replicateAll() {
+func (rf *Raft) replicateAll(periodic bool) {
 	rf.mu.Lock()
 	if rf.state != leader {
 		rf.mu.Unlock()
 		return
 	}
 	for peer := range rf.peers {
-		if peer != rf.me && !rf.replicating[peer] {
-			rf.replicating[peer] = true
+		// Coalesce Start calls, but never let a delayed RPC suppress a heartbeat.
+		if peer != rf.me && (periodic || rf.inFlight[peer] == 0) {
+			rf.inFlight[peer]++
 			go rf.replicatePeer(peer)
 		}
 	}
@@ -389,7 +460,7 @@ func (rf *Raft) replicateAll() {
 func (rf *Raft) replicatePeer(server int) {
 	defer func() {
 		rf.mu.Lock()
-		rf.replicating[server] = false
+		rf.inFlight[server]--
 		rf.mu.Unlock()
 	}()
 
@@ -400,12 +471,39 @@ func (rf *Raft) replicatePeer(server int) {
 			return
 		}
 		nextIndex := rf.nextIndex[server]
-		entries := append([]LogEntry(nil), rf.log[nextIndex:]...)
+		if nextIndex <= rf.snapshotIndex {
+			args := &InstallSnapshotArgs{
+				Term: rf.currentTerm, LeaderID: rf.me,
+				LastIncludedIndex: rf.snapshotIndex, LastIncludedTerm: rf.snapshotTerm,
+				Data: rf.snapshot,
+			}
+			term := rf.currentTerm
+			rf.mu.Unlock()
+			var reply InstallSnapshotReply
+			if rf.sendInstallSnapshot(server, args, &reply) {
+				rf.mu.Lock()
+				if reply.Term > rf.currentTerm {
+					rf.becomeFollowerLocked(reply.Term)
+					rf.mu.Unlock()
+					return
+				}
+				if rf.state != leader || rf.currentTerm != term || rf.matchIndex[server] >= args.LastIncludedIndex {
+					rf.mu.Unlock()
+					return
+				}
+				rf.nextIndex[server] = args.LastIncludedIndex + 1
+				rf.matchIndex[server] = args.LastIncludedIndex
+				rf.mu.Unlock()
+				continue
+			}
+			return
+		}
+		entries := append([]LogEntry(nil), rf.log[nextIndex-rf.snapshotIndex:]...)
 		args := &AppendEntriesArgs{
 			Term:         rf.currentTerm,
 			LeaderID:     rf.me,
 			PrevLogIndex: nextIndex - 1,
-			PrevLogTerm:  rf.log[nextIndex-1].Term,
+			PrevLogTerm:  rf.termAt(nextIndex - 1),
 			Entries:      entries,
 			LeaderCommit: rf.commitIndex,
 		}
@@ -428,18 +526,22 @@ func (rf *Raft) replicatePeer(server int) {
 			return
 		}
 		if reply.Success {
-			rf.nextIndex[server] = nextIndex + len(entries)
-			rf.matchIndex[server] = rf.nextIndex[server] - 1
+			rf.matchIndex[server] = max(rf.matchIndex[server], args.PrevLogIndex+len(entries))
+			rf.nextIndex[server] = rf.matchIndex[server] + 1
 			rf.updateCommitIndexLocked()
 			rf.mu.Unlock()
 			return
 		}
+		if rf.nextIndex[server] != nextIndex || args.PrevLogIndex <= rf.matchIndex[server] {
+			rf.mu.Unlock()
+			return
+		}
 		if reply.XTerm == -1 {
-			rf.nextIndex[server] = reply.XLen
+			rf.nextIndex[server] = reply.XIndex
 		} else {
 			lastIndex := -1
-			for i := len(rf.log) - 1; i >= 1; i-- {
-				if rf.log[i].Term == reply.XTerm {
+			for i := rf.lastLogIndex(); i > rf.snapshotIndex; i-- {
+				if rf.termAt(i) == reply.XTerm {
 					lastIndex = i
 					break
 				}
@@ -451,57 +553,15 @@ func (rf *Raft) replicatePeer(server int) {
 				rf.nextIndex[server] = reply.XIndex
 			}
 		}
-		if rf.nextIndex[server] < 1 {
-			rf.nextIndex[server] = 1
-		}
+		rf.nextIndex[server] = max(rf.nextIndex[server], rf.matchIndex[server]+1)
 		rf.mu.Unlock()
 		continue
 	}
 }
 
-func (rf *Raft) sendHeartbeats() {
-	rf.mu.Lock()
-	if rf.state != leader {
-		rf.mu.Unlock()
-		return
-	}
-	term := rf.currentTerm
-	args := make([]*AppendEntriesArgs, len(rf.peers))
-	for peer := range rf.peers {
-		if peer == rf.me {
-			continue
-		}
-		args[peer] = &AppendEntriesArgs{
-			Term:         term,
-			LeaderID:     rf.me,
-			PrevLogIndex: 0,
-			PrevLogTerm:  0,
-			LeaderCommit: 0,
-		}
-	}
-	rf.mu.Unlock()
-
-	for peer := range rf.peers {
-		if peer == rf.me {
-			continue
-		}
-		go func(server int, heartbeat *AppendEntriesArgs) {
-			var reply AppendEntriesReply
-			if !rf.sendAppendEntries(server, heartbeat, &reply) {
-				return
-			}
-			rf.mu.Lock()
-			defer rf.mu.Unlock()
-			if reply.Term > rf.currentTerm {
-				rf.becomeFollowerLocked(reply.Term)
-			}
-		}(peer, args[peer])
-	}
-}
-
 func (rf *Raft) updateCommitIndexLocked() {
-	for index := len(rf.log) - 1; index > rf.commitIndex; index-- {
-		if rf.log[index].Term != rf.currentTerm {
+	for index := rf.lastLogIndex(); index > rf.commitIndex; index-- {
+		if rf.termAt(index) != rf.currentTerm {
 			continue
 		}
 		count := 1
@@ -524,10 +584,20 @@ func (rf *Raft) applyCommitted() {
 			rf.mu.Unlock()
 			return
 		}
+		if rf.lastApplied < rf.snapshotIndex {
+			rf.lastApplied = rf.snapshotIndex
+			msg := raftapi.ApplyMsg{
+				SnapshotValid: true, Snapshot: append([]byte(nil), rf.snapshot...),
+				SnapshotIndex: rf.snapshotIndex, SnapshotTerm: rf.snapshotTerm,
+			}
+			rf.mu.Unlock()
+			rf.applyCh <- msg
+			continue
+		}
 		rf.lastApplied++
 		msg := raftapi.ApplyMsg{
 			CommandValid: true,
-			Command:      rf.log[rf.lastApplied].Command,
+			Command:      rf.log[rf.lastApplied-rf.snapshotIndex].Command,
 			CommandIndex: rf.lastApplied,
 		}
 		rf.mu.Unlock()
@@ -540,9 +610,9 @@ func (rf *Raft) becomeLeaderLocked() {
 	rf.nextIndex = make([]int, len(rf.peers))
 	rf.matchIndex = make([]int, len(rf.peers))
 	for peer := range rf.peers {
-		rf.nextIndex[peer] = len(rf.log)
+		rf.nextIndex[peer] = rf.lastLogIndex() + 1
 	}
-	rf.matchIndex[rf.me] = len(rf.log) - 1
+	rf.matchIndex[rf.me] = rf.lastLogIndex()
 	rf.lastHeartbeat = time.Time{}
 }
 
@@ -551,6 +621,24 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (rf *Raft) lastLogIndex() int {
+	return rf.snapshotIndex + len(rf.log) - 1
+}
+
+func (rf *Raft) termAt(index int) int {
+	if index == rf.snapshotIndex {
+		return rf.snapshotTerm
+	}
+	return rf.log[index-rf.snapshotIndex].Term
 }
 
 func (rf *Raft) becomeFollowerLocked(term int) {
@@ -591,13 +679,16 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 	rf.applyCh = applyCh
-	rf.replicating = make([]bool, len(peers))
+	rf.inFlight = make([]int, len(peers))
 	rf.resetElectionDeadlineLocked()
 
 	// Your initialization code here (3A, 3B, 3C).
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
+	rf.snapshot = persister.ReadSnapshot()
+	rf.commitIndex = rf.snapshotIndex
+	rf.lastApplied = rf.snapshotIndex
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
