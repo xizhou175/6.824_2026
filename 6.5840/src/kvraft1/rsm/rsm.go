@@ -2,21 +2,25 @@ package rsm
 
 import (
 	"sync"
+	"time"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labrpc"
-	"6.5840/raft1"
+	raft "6.5840/raft1"
 	"6.5840/raftapi"
-	"6.5840/tester1"
-
+	tester "6.5840/tester1"
 )
 
 type Op struct {
-	// Your definitions here.
-	// Field names must start with capital letters,
-	// otherwise RPC will break.
+	Me  int
+	Id  int
+	Req any
 }
 
+type result struct {
+	op    Op
+	reply any
+}
 
 // A server (i.e., ../server.go) that wants to replicate itself calls
 // MakeRSM and must implement the StateMachine interface.  This
@@ -37,7 +41,9 @@ type RSM struct {
 	applyCh      chan raftapi.ApplyMsg
 	maxraftstate int // snapshot if log grows this big
 	sm           StateMachine
-	// Your definitions here.
+	OpId         int
+	pending      map[int]chan result // Raft log index -> waiting Submit
+	done         chan struct{}
 }
 
 // servers[] contains the ports of the set of
@@ -61,10 +67,13 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		maxraftstate: maxraftstate,
 		applyCh:      make(chan raftapi.ApplyMsg),
 		sm:           sm,
+		pending:      make(map[int]chan result),
+		done:         make(chan struct{}),
 	}
 	if !tester.UseRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
+	go rsm.reader()
 	return rsm
 }
 
@@ -72,16 +81,63 @@ func (rsm *RSM) Raft() raftapi.Raft {
 	return rsm.rf
 }
 
+func (rsm *RSM) reader() {
+	defer close(rsm.done)
+	for msg := range rsm.applyCh {
+		if !msg.CommandValid {
+			continue
+		}
+		op := msg.Command.(Op)
+		reply := rsm.sm.DoOp(op.Req)
+		rsm.mu.Lock()
+		ch := rsm.pending[msg.CommandIndex]
+		rsm.mu.Unlock()
+		if ch != nil {
+			ch <- result{op, reply}
+		}
+	}
+}
 
 // Submit a command to Raft, and wait for it to be committed.  It
 // should return ErrWrongLeader if client should find new leader and
 // try again.
 func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 
-	// Submit creates an Op structure to run a command through Raft;
-	// for example: op := Op{Me: rsm.me, Id: id, Req: req}, where req
-	// is the argument to Submit and id is a unique id for the op.
+	// Register the waiter before the reader can look up a fast commit.
+	rsm.mu.Lock()
+	op := Op{Me: rsm.me, Id: rsm.OpId, Req: req}
+	rsm.OpId++
+	index, term, ok := rsm.rf.Start(op)
+	if !ok {
+		rsm.mu.Unlock()
+		return rpc.ErrWrongLeader, nil
+	}
+	ch := make(chan result, 1)
+	rsm.pending[index] = ch
+	rsm.mu.Unlock()
+	defer func() {
+		rsm.mu.Lock()
+		if rsm.pending[index] == ch {
+			delete(rsm.pending, index)
+		}
+		rsm.mu.Unlock()
+	}()
 
-	// your code here
-	return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case res := <-ch:
+			if res.op.Me != op.Me || res.op.Id != op.Id {
+				return rpc.ErrWrongLeader, nil
+			}
+			return rpc.OK, res.reply
+		case <-ticker.C:
+			if current, leader := rsm.rf.GetState(); !leader || current != term {
+				return rpc.ErrWrongLeader, nil
+			}
+		case <-rsm.done:
+			return rpc.ErrWrongLeader, nil
+		}
+	}
 }
