@@ -1,43 +1,50 @@
 package kvraft
 
 import (
-	"6.5840/kvsrv1/rpc"
-	"6.5840/kvtest1"
-	"6.5840/tester1"
-)
+	"sync/atomic"
+	"time"
 
+	"6.5840/kvsrv1/rpc"
+	kvtest "6.5840/kvtest1"
+	tester "6.5840/tester1"
+)
 
 type Clerk struct {
 	clnt    *tester.Clnt
 	servers []string
-	leader int // last successful leader (index into servers[])
-	// You can add to this struct.
+	leader  atomic.Int64
 }
 
 func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
-	ck := &Clerk{clnt: clnt, servers: servers}
-	// You'll have to add code here.
-	return ck
+	return &Clerk{clnt: clnt, servers: servers}
 }
 
 func (ck *Clerk) Leader() int {
-	return ck.leader
+	return int(ck.leader.Load())
+}
+
+func (ck *Clerk) nextServer(server, first int) int {
+	next := (server + 1) % len(ck.servers)
+	if next == first {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return next
 }
 
 // Get fetches the current value and version for a key.  It returns
 // ErrNoKey if the key does not exist. It keeps trying forever in the
 // face of all other errors.
-//
-// You can send an RPC to server i with code like this:
-// ok := ck.clnt.Call(ck.servers[i], "KVServer.Get", &args, &reply)
-//
-// The types of args and reply (including whether they are pointers)
-// must match the declared types of the RPC handler function's
-// arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
-
-	// You will have to modify this function.
-	return "", 0, ""
+	args := rpc.GetArgs{Key: key}
+	first := ck.Leader()
+	for server := first; ; server = ck.nextServer(server, first) {
+		var reply rpc.GetReply
+		ok := ck.clnt.Call(ck.servers[server], "KVServer.Get", &args, &reply)
+		if ok && reply.Err != rpc.ErrWrongLeader {
+			ck.leader.Store(int64(server))
+			return reply.Value, reply.Version, reply.Err
+		}
+	}
 }
 
 // Put updates key with value only if the version in the
@@ -48,16 +55,23 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // performed at the server. If the server returns ErrVersion on a
 // resend RPC, then Put must return ErrMaybe to the application, since
 // its earlier RPC might have been processed by the server successfully
-// but the response was lost, and the the Clerk doesn't know if
+// but the response was lost, and the Clerk doesn't know if
 // the Put was performed or not.
-//
-// You can send an RPC to server i with code like this:
-// ok := ck.clnt.Call(ck.servers[i], "KVServer.Put", &args, &reply)
-//
-// The types of args and reply (including whether they are pointers)
-// must match the declared types of the RPC handler function's
-// arguments. Additionally, reply must be passed as a pointer.
-func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
-	return ""
+func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
+	args := rpc.PutArgs{Key: key, Value: value, Version: version}
+	first := ck.Leader()
+	retried := false
+	for server := first; ; server = ck.nextServer(server, first) {
+		var reply rpc.PutReply
+		ok := ck.clnt.Call(ck.servers[server], "KVServer.Put", &args, &reply)
+		if !ok || reply.Err == rpc.ErrWrongLeader {
+			retried = true
+			continue
+		}
+		ck.leader.Store(int64(server))
+		if retried && reply.Err == rpc.ErrVersion {
+			return rpc.ErrMaybe
+		}
+		return reply.Err
+	}
 }

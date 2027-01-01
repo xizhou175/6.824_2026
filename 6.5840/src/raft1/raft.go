@@ -44,6 +44,7 @@ type Raft struct {
 	nextIndex        []int
 	matchIndex       []int
 	applyCh          chan raftapi.ApplyMsg
+	applyReady       *sync.Cond
 	inFlight         []int
 }
 
@@ -265,7 +266,10 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		rf.persist()
 	}
 	// An older RPC may only verify a prefix of the local log.
-	rf.commitIndex = max(rf.commitIndex, min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries)))
+	if commit := min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries)); commit > rf.commitIndex {
+		rf.commitIndex = commit
+		rf.applyReady.Signal()
+	}
 
 	reply.Term = rf.currentTerm
 	reply.Success = true
@@ -300,6 +304,7 @@ func (rf *Raft) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapsho
 	rf.snapshot = append([]byte(nil), args.Data...)
 	rf.commitIndex = rf.snapshotIndex
 	rf.persist()
+	rf.applyReady.Signal()
 }
 
 // example code to send a RequestVote RPC to a server.
@@ -458,9 +463,16 @@ func (rf *Raft) replicateAll(periodic bool) {
 }
 
 func (rf *Raft) replicatePeer(server int) {
+	sentThrough := -1
 	defer func() {
 		rf.mu.Lock()
 		rf.inFlight[server]--
+		// Start may have added entries while the last RPC was in flight.
+		if rf.state == leader && rf.inFlight[server] == 0 && sentThrough >= 0 &&
+			sentThrough < rf.lastLogIndex() && rf.nextIndex[server] <= rf.lastLogIndex() {
+			rf.inFlight[server]++
+			go rf.replicatePeer(server)
+		}
 		rf.mu.Unlock()
 	}()
 
@@ -499,6 +511,7 @@ func (rf *Raft) replicatePeer(server int) {
 			return
 		}
 		entries := append([]LogEntry(nil), rf.log[nextIndex-rf.snapshotIndex:]...)
+		sentThrough = rf.lastLogIndex()
 		args := &AppendEntriesArgs{
 			Term:         rf.currentTerm,
 			LeaderID:     rf.me,
@@ -572,6 +585,7 @@ func (rf *Raft) updateCommitIndexLocked() {
 		}
 		if count > len(rf.peers)/2 {
 			rf.commitIndex = index
+			rf.applyReady.Signal()
 			return
 		}
 	}
@@ -580,9 +594,8 @@ func (rf *Raft) updateCommitIndexLocked() {
 func (rf *Raft) applyCommitted() {
 	for {
 		rf.mu.Lock()
-		if rf.lastApplied >= rf.commitIndex {
-			rf.mu.Unlock()
-			return
+		for rf.lastApplied >= rf.commitIndex {
+			rf.applyReady.Wait()
 		}
 		if rf.lastApplied < rf.snapshotIndex {
 			rf.lastApplied = rf.snapshotIndex
@@ -679,6 +692,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.commitIndex = 0
 	rf.lastApplied = 0
 	rf.applyCh = applyCh
+	rf.applyReady = sync.NewCond(&rf.mu)
 	rf.inFlight = make([]int, len(peers))
 	rf.resetElectionDeadlineLocked()
 
@@ -692,12 +706,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
-	go func() {
-		for {
-			rf.applyCommitted()
-			time.Sleep(10 * time.Millisecond)
-		}
-	}()
+	go rf.applyCommitted()
 
 	return rf
 }

@@ -5,15 +5,19 @@ import (
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labgob"
 	"6.5840/labrpc"
-	"6.5840/tester1"
-
+	tester "6.5840/tester1"
 )
+
+type Value struct {
+	val     string
+	version rpc.Tversion
+}
 
 type KVServer struct {
 	me  int
 	rsm *rsm.RSM
 
-	// Your definitions here.
+	kvTb map[string]Value
 }
 
 // To type-cast req to the right type, take a look at Go's type switches or type
@@ -22,8 +26,26 @@ type KVServer struct {
 // https://go.dev/tour/methods/16
 // https://go.dev/tour/methods/15
 func (kv *KVServer) DoOp(req any) any {
-	// Your code here
-	return nil
+	switch args := req.(type) {
+	case rpc.PutArgs:
+		value, ok := kv.kvTb[args.Key]
+		if !ok && args.Version != 0 {
+			return rpc.PutReply{Err: rpc.ErrNoKey}
+		}
+		if value.version != args.Version {
+			return rpc.PutReply{Err: rpc.ErrVersion}
+		}
+		kv.kvTb[args.Key] = Value{val: args.Value, version: value.version + 1}
+		return rpc.PutReply{Err: rpc.OK}
+	case rpc.GetArgs:
+		value, ok := kv.kvTb[args.Key]
+		if !ok {
+			return rpc.GetReply{Err: rpc.ErrNoKey}
+		}
+		return rpc.GetReply{Value: value.val, Version: value.version, Err: rpc.OK}
+	default:
+		panic("unknown operation")
+	}
 }
 
 func (kv *KVServer) Snapshot() []byte {
@@ -39,12 +61,24 @@ func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
 	// Your code here. Use kv.rsm.Submit() to submit args
 	// You can use go's type casts to turn the any return value
 	// of Submit() into a GetReply: rep.(rpc.GetReply)
+	err, res := kv.rsm.Submit(*args)
+	if err != rpc.OK {
+		reply.Err = err
+		return
+	}
+	*reply = res.(rpc.GetReply)
 }
 
 func (kv *KVServer) Put(args *rpc.PutArgs, reply *rpc.PutReply) {
 	// Your code here. Use kv.rsm.Submit() to submit args
 	// You can use go's type casts to turn the any return value
 	// of Submit() into a PutReply: rep.(rpc.PutReply)
+	err, res := kv.rsm.Submit(*args)
+	if err != rpc.OK {
+		reply.Err = err
+		return
+	}
+	*reply = res.(rpc.PutReply)
 }
 
 // StartKVServer() and MakeRSM() must return quickly, so they should
@@ -56,8 +90,7 @@ func StartKVServer(servers []*labrpc.ClientEnd, gid tester.Tgid, me int, persist
 	labgob.Register(rpc.PutArgs{})
 	labgob.Register(rpc.GetArgs{})
 
-	kv := &KVServer{me: me}
-
+	kv := &KVServer{me: me, kvTb: make(map[string]Value)}
 
 	kv.rsm = rsm.MakeRSM(servers, me, persister, maxraftstate, kv)
 	// You may need initialization code here.
