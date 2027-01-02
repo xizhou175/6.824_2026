@@ -1,6 +1,9 @@
 package kvraft
 
 import (
+	"bytes"
+	"fmt"
+
 	"6.5840/kvraft1/rsm"
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labgob"
@@ -9,8 +12,8 @@ import (
 )
 
 type Value struct {
-	val     string
-	version rpc.Tversion
+	Val     string
+	Version rpc.Tversion
 }
 
 type KVServer struct {
@@ -32,29 +35,39 @@ func (kv *KVServer) DoOp(req any) any {
 		if !ok && args.Version != 0 {
 			return rpc.PutReply{Err: rpc.ErrNoKey}
 		}
-		if value.version != args.Version {
+		if value.Version != args.Version {
 			return rpc.PutReply{Err: rpc.ErrVersion}
 		}
-		kv.kvTb[args.Key] = Value{val: args.Value, version: value.version + 1}
+		kv.kvTb[args.Key] = Value{Val: args.Value, Version: value.Version + 1}
 		return rpc.PutReply{Err: rpc.OK}
 	case rpc.GetArgs:
 		value, ok := kv.kvTb[args.Key]
 		if !ok {
 			return rpc.GetReply{Err: rpc.ErrNoKey}
 		}
-		return rpc.GetReply{Value: value.val, Version: value.version, Err: rpc.OK}
+		return rpc.GetReply{Value: value.Val, Version: value.Version, Err: rpc.OK}
 	default:
 		panic("unknown operation")
 	}
 }
 
 func (kv *KVServer) Snapshot() []byte {
-	// Your code here
-	return nil
+	var buf bytes.Buffer
+	if err := labgob.NewEncoder(&buf).Encode(kv.kvTb); err != nil {
+		panic(fmt.Errorf("encode KV snapshot: %w", err))
+	}
+	return buf.Bytes()
 }
 
 func (kv *KVServer) Restore(data []byte) {
-	// Your code here
+	if len(data) == 0 {
+		return
+	}
+	table := make(map[string]Value)
+	if err := labgob.NewDecoder(bytes.NewReader(data)).Decode(&table); err != nil {
+		panic(fmt.Errorf("decode KV snapshot: %w", err))
+	}
+	kv.kvTb = table
 }
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {

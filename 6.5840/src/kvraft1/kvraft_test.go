@@ -336,6 +336,23 @@ func TestPersistPartitionUnreliableLinearizable4B(t *testing.T) {
 // recover by using the InstallSnapshot RPC?
 // also checks that majority discards committed log entries
 // even if minority doesn't respond.
+func TestKVSnapshotRoundTrip(t *testing.T) {
+	kv := &KVServer{kvTb: map[string]Value{"key": {Val: "saved", Version: 3}}}
+	snapshot := kv.Snapshot()
+
+	kv.kvTb["key"] = Value{Val: "newer", Version: 4}
+	kv.kvTb["extra"] = Value{Val: "not in snapshot", Version: 1}
+	kv.Restore(snapshot)
+
+	want := rpc.GetReply{Value: "saved", Version: 3, Err: rpc.OK}
+	if got := kv.DoOp(rpc.GetArgs{Key: "key"}); got != want {
+		t.Fatalf("restored key: got %+v, want %+v", got, want)
+	}
+	if got := kv.DoOp(rpc.GetArgs{Key: "extra"}).(rpc.GetReply); got.Err != rpc.ErrNoKey {
+		t.Fatalf("key absent from snapshot survived restore: %+v", got)
+	}
+}
+
 func TestSnapshotRPC4C(t *testing.T) {
 	const (
 		NSRV         = 3
